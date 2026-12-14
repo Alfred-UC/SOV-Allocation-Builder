@@ -391,10 +391,10 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
   ];
 
   const BOND_GUIDE = 'Bill at the first requisition with the surety invoice attached.';
-  const MAT_GUIDE = 'Carries material cost, sales tax and the material share of profit. Bill as material is procured, stored or delivered; expect the GC to ask for invoices, bills of lading and stored-material insurance.';
+  const MAT_GUIDE = 'Carries material cost and sales tax, marked up with the system\'s overhead and profit and its share of the contract balance. Bill as material is procured, stored or delivered; expect the GC to ask for invoices, bills of lading and stored-material insurance.';
   const LAB_GUIDE = 'Bill by measurable installed percent complete.';
 
-  // Lines the user adds in Settings. They bill by the phase picked for them and, like every general line, are paid for by overhead.
+  // Lines the user adds in Settings. They bill by the phase picked for them and, like every general line, come off the top of the contract sum.
   const PHASE_TIMING = { precon: 'Before site', start: 'Site start', ongoing: 'Ongoing', tail: 'Closeout' };
   const PHASE_GUIDE = {
     precon: 'Bill when this work is done and accepted, before you are on site.',
@@ -471,40 +471,6 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
     return { M, L, oh, pr, taxM, taxL, rateM: tr.mat, rateL: tr.lab, Sub, OH, SubOH, PR, TAX, TAXL, price, V: Math.round(price / 100) * 100 };
   }
 
-  // Profit % (4 decimals) that makes a system price out to the entered total; null if it can't.
-  function tieProfit(s, rates, totalDollars) {
-    const T = toCents(totalDollars);
-    const base = priceSystem(Object.assign({}, s, { pr: 0 }), rates);
-    if (T <= 0 || base.SubOH <= 0 || T % 100 !== 0) return null;
-    const p0 = (T - base.TAX - base.TAXL - base.SubOH) / base.SubOH * 100;
-    if (!isFinite(p0) || p0 < 0) return null;
-    let p = Math.round(p0 * 1e4) / 1e4;
-    for (let k = 0; k < 400; k++) {
-      const v = priceSystem(Object.assign({}, s, { pr: p }), rates).V;
-      if (v === T) return p;
-      p = Math.round((p + (v < T ? 1e-4 : -1e-4)) * 1e4) / 1e4;
-      if (p < 0) return null;
-    }
-    return null;
-  }
-
-  // Overhead % (4 decimals) that makes a system price out to the entered total at its current profit; null if it can't.
-  function tieOverhead(s, rates, totalDollars) {
-    const T = toCents(totalDollars);
-    const base = priceSystem(Object.assign({}, s, { oh: 0 }), rates);
-    if (T <= 0 || base.Sub <= 0 || T % 100 !== 0) return null;
-    const o0 = ((T - base.TAX - base.TAXL) / (1 + num(s.pr) / 100) / base.Sub - 1) * 100;
-    if (!isFinite(o0) || o0 < 0) return null;
-    let o = Math.round(o0 * 1e4) / 1e4;
-    for (let k = 0; k < 400; k++) {
-      const v = priceSystem(Object.assign({}, s, { oh: o }), rates).V;
-      if (v === T) return o;
-      o = Math.round((o + (v < T ? 1e-4 : -1e-4)) * 1e4) / 1e4;
-      if (o < 0) return null;
-    }
-    return null;
-  }
-
   function presetPct(key) {
     const p = POSTURES[key] || POSTURES.balanced;
     const out = {};
@@ -549,19 +515,20 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
       x = x || {};
       return Object.assign(priceSystem(x, rates), {
         idx: i, name: String(x.name || '').trim() || ('System ' + (i + 1)), scope: String(x.scope || '').trim(),
-        T: Math.max(0, toCents(x.total)), areas: cleanAreas(x.areas), mAreas: cleanAreas(x.mAreas)
+        areas: cleanAreas(x.areas), mAreas: cleanAreas(x.mAreas)
       });
     });
     const sys = all.filter(x => x.V > 0);
     const badSys = all.filter(x => x.V <= 0 && (x.M || x.L));
-    const C = sys.reduce((a, x) => a + x.V, 0);
-    if (C <= 0) return { empty: true, badSys, posture: isCustom ? 'custom' : posture, contract };
+    const est = sys.reduce((a, x) => a + x.V, 0); // the systems' estimates, each priced by the formula
+    if (est <= 0) return { empty: true, badSys, posture: isCustom ? 'custom' : posture, contract };
+    const C = contract > 0 ? contract : est;      // the SOV always adds up to the contract sum
 
     const pct = isCustom ? Object.assign(presetPct('balanced'), input.custom.pct || {}) : presetPct(posture);
     GENERAL.forEach(g => { pct[g.id] = Math.max(0, num(pct[g.id])); });
 
-    // General lines: % of the SOV total (rounded to the chosen unit) or a dollar amount, line by line.
-    // Overhead is what pays for them. A dollar line's % is worked out for the range checks.
+    // General lines: % of the contract sum (rounded to the chosen unit) or a dollar amount, line by line.
+    // A dollar line's % is worked out for the range checks.
     const amounts = input.amounts || {};
     const modes = input.modes || {};
     const isDollar = id => modes[id] === '$' || (!input.modes && amounts[id] != null && amounts[id] !== '');
@@ -578,12 +545,16 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
       : Object.assign(x, { value: roundTo(C * x.pct / 100, R) })));
     const bond = Math.max(0, toCents(s.bond));
     const G = gen.reduce((a, g) => a + g.value, 0) + extra.reduce((a, x) => a + x.value, 0) + bond;
-    const Galloc = allocate(G, sys.map(x => x.V), 100); // pro-rata by system value, like the Orafol reconciliation
+    // What the general lines leave of the contract goes to the systems in proportion to their estimates:
+    // each system gets its estimate plus its share of the balance (contract - general lines - estimates).
+    const balance = C - G - est;
+    const S = allocate(C - G, sys.map(x => x.V), 100);
 
-    // Profit rides on material and labor in proportion to cost. Tax stays with the cost it's on, unmarked.
-    const share = (x, part) => (x.Sub > 0 ? x.PR * part / x.Sub : 0);
-    const mat = sys.map(x => (x.M > 0 ? Math.round((x.M + x.TAX + share(x, x.M)) / 100) * 100 : 0));
-    const labor = sys.map((x, i) => x.V - mat[i] - Galloc[i]); // labor + labor tax + its profit + overhead the general lines don't use
+    // Material and labor each carry the system's overhead and profit in proportion to cost, as in the estimate,
+    // and both scale with the system's share of the contract. Tax stays with the cost it's on, unmarked.
+    const matEst = sys.map(x => (x.M > 0 && x.Sub > 0 ? x.M + x.TAX + (x.OH + x.PR) * x.M / x.Sub : 0));
+    const mat = sys.map((x, i) => (matEst[i] <= 0 ? 0 : x.L > 0 || x.TAXL > 0 ? Math.round(matEst[i] * S[i] / x.V / 100) * 100 : S[i]));
+    const labor = sys.map((x, i) => S[i] - mat[i]); // the rest of the system's share: labor and labor tax, with the same markup and scaling
     const floor = sys.map(x => Math.ceil(x.L * (1 + f)) + x.TAXL); // labor tax rides in the labor line but isn't margin
     const mk = sys.map((x, i) => (x.M > 0 ? (mat[i] - x.M - x.TAX) / (x.M + x.TAX) : null)); // markup over invoice (material + tax)
 
@@ -657,14 +628,11 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
 
     const sysRows = sys.map((x, i) => ({
       idx: x.idx, name: x.name, scope: x.scope, V: x.V, price: x.price, M: x.M, L: x.L, OH: x.OH, PR: x.PR, TAX: x.TAX, TAXL: x.TAXL,
-      oh: x.oh, pr: x.pr, mk: mk[i], mat: mat[i], labor: labor[i], laborNet: labor[i] - x.TAXL, gen: Galloc[i],
-      total: mat[i] + labor[i] + Galloc[i], floor: floor[i],
+      oh: x.oh, pr: x.pr, mk: mk[i], mat: mat[i], labor: labor[i], laborNet: labor[i] - x.TAXL,
+      share: S[i], spread: S[i] - x.V, total: mat[i] + labor[i], floor: floor[i],
       cov: x.L > 0 ? (labor[i] - x.TAXL) / x.L : null, areas: x.areas.length, areaAmts: areaAmts[i],
       areaPct: x.areas.reduce((a, b) => a + b.w, 0),
-      mAreas: x.mAreas.length, mAreaAmts: mAreaAmts[i], mAreaPct: x.mAreas.reduce((a, b) => a + b.w, 0),
-      T: x.T, tie: x.T > 0 ? x.V === x.T : null,
-      tieP: x.T > 0 && x.V !== x.T ? tieProfit(inSys[x.idx], rates, x.T / 100) : null,
-      tieO: x.T > 0 && x.V !== x.T ? tieOverhead(inSys[x.idx], rates, x.T / 100) : null
+      mAreas: x.mAreas.length, mAreaAmts: mAreaAmts[i], mAreaPct: x.mAreas.reduce((a, b) => a + b.w, 0)
     }));
 
     // Review checks.
@@ -675,43 +643,20 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
 
     badSys.forEach(x => chk('fix', x.name + ': no cost entered', 'Enter material or labor cost for this system, or remove it.', { sys: x.idx }));
 
-    // Totals: does everything add up to the numbers you were awarded?
-    const untied = sysRows.filter(r => r.tie === false);
-    const missing = sysRows.filter(r => r.T === 0);
-    untied.forEach(r => chk('fix', r.name + ': prices out ' + offBy(r.V, r.T) + ' its total',
-      'The estimate gives ' + usd(r.V) + '; the entered total is ' + usd(r.T) + '. ' +
-      (r.tieO !== null || r.tieP !== null
-        ? [r.tieO !== null ? 'overhead of ' + r.tieO + '%' : '', r.tieP !== null ? 'profit of ' + r.tieP + '%' : ''].filter(Boolean).join(' or ').replace(/^./, c => c.toUpperCase()) + ' would tie it.'
-        : 'Check the costs and percentages.'), { sys: r.idx, tieP: r.tieP, tieO: r.tieO }));
-    if (missing.length) chk('watch', 'No system total for ' + missing.map(r => r.name).join(', '), 'Enter the awarded value for each system so the app can confirm the estimate ties to it.');
-    else if (!untied.length) chk('ok', 'Every system ties to its total', 'Each estimate prices out to the awarded value you entered.');
-    if (contract > 0) {
-      if (C === contract) chk('ok', 'SOV total ties to the contract sum', usd(C) + ' across ' + sys.length + ' system' + (sys.length === 1 ? '' : 's') + '.');
-      else chk('fix', 'SOV total is ' + offBy(C, contract) + ' the contract sum',
-        'SOV total ' + usd(C) + ' against a contract sum of ' + usd(contract) + '. ' +
-        (untied.length ? 'Start with the systems that don\'t tie.' : 'Check the contract sum, or whether a system is missing.'));
-      const sumT = sysRows.reduce((a, r) => a + r.T, 0);
-      if (!missing.length && sumT !== contract) chk('fix', 'System totals add up to ' + usd(sumT) + ', not ' + usd(contract),
-        'The awarded values you entered don\'t add up to the contract sum. One of them, or the contract sum, is off.');
-    } else {
-      chk('watch', 'No contract sum entered', 'Enter it on the Systems tab so the SOV total can be checked against it.');
-    }
-
-    // Overhead is what pays for the general lines.
-    if (sumOH < G) chk('watch', 'Overhead is ' + usd(G - sumOH) + ' short of the general lines',
-      'Overhead ' + usd(sumOH) + ' against ' + usd(G) + ' of general lines, equipment included. Labor makes up the difference, which thins your labor lines.' +
-      (sumSub > 0 ? ' Overhead of about ' + (Math.ceil(G / sumSub * 1000) / 10) + '% on every system would cover them.' : ''), { needOH: sumSub > 0 ? G / sumSub * 100 : null });
-    else chk('ok', 'Overhead covers the general lines',
-      'Overhead ' + usd(sumOH) + ' against ' + usd(G) + ' of general lines. The extra ' + usd(sumOH - G) + ' goes to labor.');
+    // The contract sum: entered, and not wildly above what the systems are estimated at.
+    if (contract <= 0) chk('watch', 'No contract sum entered', 'Enter it on the Systems tab. Until then the SOV is built on your systems\' estimate total of ' + usd(est) + '.');
+    if (C - G <= 0) chk('fix', 'General lines take the whole contract', 'They add up to ' + usd(G) + ' against ' + usd(C) + ', which leaves nothing for material and labor. Check the contract sum and the general lines.');
+    else if (contract > 0 && (C - G) / est > 1.10) chk('watch', 'Systems get ' + Math.round(((C - G) / est - 1) * 100) + '% more than their estimates',
+      'After the general lines, the contract leaves ' + usd(balance) + ' more than your systems are estimated at, and it is spread over their material and labor lines. If a system or a cost is missing, add it first.');
 
     sysRows.forEach(r => {
       const cmp = { kind: 'labor', a: r.laborNet, b: r.L, tax: r.TAXL };
       if (r.labor < 0) {
-        chk('fix', r.name + ': labor line is negative', 'The general lines take more than this system\'s overhead and labor can carry. Lower the general line percentages or check the inputs.', { sys: r.idx, cmp });
+        chk('fix', r.name + ': labor line is negative', 'After the general lines, the contract leaves nothing for this system. Check the contract sum and the general lines.', { sys: r.idx, cmp });
       } else if (r.L === 0) {
-        if (r.labor > 0) chk('watch', r.name + ': labor line with no labor cost', 'Overhead and profit are sitting in a labor line with no install estimate behind it. Enter the install cost, or accept it if this is supply-only.', { sys: r.idx });
+        if (r.labor > 0) chk('watch', r.name + ': labor line with no labor cost', 'Part of this system\'s share sits in a labor line with no install estimate behind it. Enter the install cost, or accept it if this is supply-only.', { sys: r.idx });
       } else if (r.laborNet < r.L) {
-        chk('fix', r.name + ': labor scheduled below labor cost', 'Once materials are billed, the remaining labor value won\'t cover your crews, and a GC checking unit rates will see it. Lower the general line percentages or raise overhead.', { sys: r.idx, cmp });
+        chk('fix', r.name + ': labor scheduled below labor cost', 'Once materials are billed, the remaining labor value won\'t cover your crews, and a GC checking unit rates will see it. Lower the general lines, or check the contract sum and costs.', { sys: r.idx, cmp });
       } else if (r.labor < r.floor) {
         chk('watch', r.name + ': labor margin under your ' + fp(f) + ' floor', 'Labor cost is covered, but with less cushion than your floor. Thin labor lines are the first thing a GC questions on a front-loaded SOV.', { sys: r.idx, cmp });
       } else {
@@ -739,9 +684,11 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
       const hi = withMat.reduce((a, r) => (r.mk > a.mk ? r : a), withMat[0]);
       const lo = withMat.reduce((a, r) => (r.mk < a.mk ? r : a), withMat[0]);
       const where = withMat.length > 1 ? ' on ' + hi.name : '';
-      if (hi.mk > matCap + 1e-9) chk('fix', 'Material line ' + fp(hi.mk) + ' over invoice' + where, 'Over your ' + fp(matCap) + ' cap. Stored-material billing gets checked against supplier invoices, and a line this far over is likely to be cut back to invoice value. The markup comes from this system\'s profit %.');
+      if (lo.mk < -1e-9) chk('watch', 'Material line under invoice' + (withMat.length > 1 ? ' on ' + lo.name : ''),
+        'This system\'s share of the contract doesn\'t cover its material cost and tax, so you can\'t bill the full supplier invoice as stored material. Check the contract sum, the general lines and the costs.', { sys: lo.idx });
+      if (hi.mk > matCap + 1e-9) chk('fix', 'Material line ' + fp(hi.mk) + ' over invoice' + where, 'Over your ' + fp(matCap) + ' cap. Stored-material billing gets checked against supplier invoices, and a line this far over is likely to be cut back to invoice value. Material carries its share of overhead, profit and the contract balance, the same as labor. The cap is in Settings if your GCs accept more.', { sys: hi.idx });
       else if (hi.mk > matComfort + 1e-9) chk('watch', 'Material line ' + fp(hi.mk) + ' over invoice' + where, 'Above ' + fp(matComfort) + '. Defensible, but have supplier quotes or POs and freight backup ready before you bill stored material.');
-      else chk('ok', 'Material lines ' + (withMat.length > 1 && lo !== hi ? fp(lo.mk) + '–' + fp(hi.mk) : fp(hi.mk)) + ' over invoice', 'At or under the ' + fp(matComfort) + ' level that usually passes without questions.');
+      else if (lo.mk >= -1e-9) chk('ok', 'Material lines ' + (withMat.length > 1 && lo !== hi ? fp(lo.mk) + '–' + fp(hi.mk) : fp(hi.mk)) + ' over invoice', 'At or under the ' + fp(matComfort) + ' level that usually passes without questions.');
     }
 
     let rangeIssues = 0;
@@ -784,14 +731,14 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
     const cents = C % 100 !== 0 || lines.some(l => l.value % 100 !== 0);
 
     return {
-      empty: false, C, total, cents, contract, posture: isCustom ? 'custom' : posture, isCustom, pct,
+      empty: false, C, total, cents, contract, est, balance, posture: isCustom ? 'custom' : posture, isCustom, pct,
       matCap, matComfort, floorPct: f, retPct, rates,
       sumM, sumL, sumSub, sumOH, sumPR, sumTAX, sumTAXL, EQ, bond, G, gen, extra, lines, buckets, preSite, atStart, btf, remCost, btfCov,
       retainage, sysRows, checks, counts, badSys
     };
   }
 
-  const api = { GENERAL, POSTURES, PHASE_TIMING, DEFAULT_SETTINGS, compute, presetPct, priceSystem, tieProfit, tieOverhead, taxRates, allocate, toCents };
+  const api = { GENERAL, POSTURES, PHASE_TIMING, DEFAULT_SETTINGS, compute, presetPct, priceSystem, taxRates, allocate, toCents };
   root.SOVEngine = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -831,20 +778,20 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
   const LEVEL_WORD = { ok: 'OK', watch: 'Watch', fix: 'Fix' };
   const statusIcon = lvl => '<span class="sic ' + lvl + '" role="img" aria-label="' + LEVEL_WORD[lvl] + '">' + GLYPH[lvl] + '</span>';
 
-  const blankSystem = () => ({ name: '', total: 0, M: 0, L: 0, oh: 0, pr: 0, taxM: true, taxL: false, areas: [], mAreas: [] });
+  const blankSystem = () => ({ name: '', M: 0, L: 0, oh: 0, pr: 0, taxM: true, taxL: false, areas: [], mAreas: [] });
   const blankExtra = () => ({ name: '', mode: '%', pct: 0, amt: 0, phase: 'ongoing' });
   // Shop drawings, PM and equipment start as dollar amounts; every other general line starts as a percentage.
   const DEFAULT_MODES = () => ({ shops: '$', pm: '$', equip: '$' });
   const exampleState = () => ({
-    v: 3, isExample: true, tab: 'sov', project: 'Example: Warehouse Addition', contract: 596031,
+    v: 3, isExample: true, tab: 'sov', project: 'Example: Warehouse Addition', contract: 595000,
     posture: 'balanced', custom: null, settings: Object.assign({}, E.DEFAULT_SETTINGS), extra: [],
     modes: DEFAULT_MODES(), amounts: { shops: 7200, pm: 18650, equip: 17600 },
     systems: [
-      { name: 'Insulated Metal Panels (IMP)', total: 423322, M: 212000, L: 118000, oh: 15, pr: 8, taxM: true, taxL: false,
+      { name: 'Insulated Metal Panels (IMP)', M: 212000, L: 118000, oh: 15, pr: 8, taxM: true, taxL: false,
         mAreas: [{ name: 'North Elevation', w: 35 }, { name: 'West Elevation', w: 25 }, { name: 'South Elevation', w: 40 }],
         areas: [{ name: 'North Elevation', w: 35 }, { name: 'West Elevation', w: 25 }, { name: 'South Elevation', w: 40 }] },
-      { name: 'Fiber Cement Panels', total: 150846, M: 48000, L: 71000, oh: 15, pr: 8, taxM: true, taxL: false, areas: [], mAreas: [] },
-      { name: 'Aluminum Canopy', total: 21863, M: 11800, L: 5200, oh: 15, pr: 8, taxM: true, taxL: false, areas: [], mAreas: [] }
+      { name: 'Fiber Cement Panels', M: 48000, L: 71000, oh: 15, pr: 8, taxM: true, taxL: false, areas: [], mAreas: [] },
+      { name: 'Aluminum Canopy', M: 11800, L: 5200, oh: 15, pr: 8, taxM: true, taxL: false, areas: [], mAreas: [] }
     ]
   });
 
@@ -860,7 +807,7 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
       systems: s.systems.map(x => {
         x = x || {};
         const cost = (+x.M || 0) + (+x.L || 0) + (+x.E || 0);
-        return { name: x.name || '', total: 0, M: +x.M || 0, L: +x.L || 0, E: +x.E || 0, oh: 0,
+        return { name: x.name || '', M: +x.M || 0, L: +x.L || 0, E: +x.E || 0, oh: 0,
           pr: cost > 0 ? Math.round((+x.P || 0) / cost * 1e6) / 1e4 : 0, areas: Array.isArray(x.areas) ? x.areas : [] };
       })
     };
@@ -890,9 +837,13 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
       s.modes = Object.assign({}, s.modes || {});
       s.amounts = Object.assign({}, s.amounts || {});
       s.extra = Array.isArray(s.extra) ? s.extra.filter(x => x && typeof x === 'object').map(x => Object.assign(blankExtra(), x)) : [];
-      s.systems = s.systems.map(x => Object.assign(blankSystem(), x, {
-        areas: Array.isArray(x && x.areas) ? x.areas : [], mAreas: Array.isArray(x && x.mAreas) ? x.mAreas : []
-      }));
+      s.systems = s.systems.map(x => {
+        const o = Object.assign(blankSystem(), x, {
+          areas: Array.isArray(x && x.areas) ? x.areas : [], mAreas: Array.isArray(x && x.mAreas) ? x.mAreas : []
+        });
+        delete o.total; // system totals are gone: the contract sum is spread over the systems instead
+        return o;
+      });
       if (!s.systems.length) s.systems.push(blankSystem());
       if (TABS.indexOf(s.tab) < 0) s.tab = 'systems';
       return s;
@@ -963,18 +914,17 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
       (canCopy ? '<button type="button" class="btn small ghost" data-act="copy-areas">Use the ' + sp.otherWhat + ' areas</button>' : '') + '</div>' +
       '<p class="note">Enter each area\'s share of this system\'s ' + sp.what + ' line. The shares should add up to 100%.</p></div></details>';
   }
-  // Card order: name, system total, overhead and profit on their own row, then costs, tax switches, the price recap and the area splits.
+  // Card order: name, overhead and profit on their own row, then costs, tax switches, the estimate, how the system lands in the SOV, and the area splits.
   function systemCard(s, i) {
     return '<section class="card sys" data-i="' + i + '" aria-label="System ' + (i + 1) + '">' +
       '<div class="sys-head"><div class="field"><label for="sys-name-' + i + '">System ' + (i + 1) + '</label>' +
       '<input class="txt strong" id="sys-name-' + i + '" data-k="name" list="sys-names" autocomplete="off" placeholder="Insulated Metal Panels (IMP)" value="' + esc(s.name) + '"></div>' +
       '<button type="button" class="icon-btn" data-act="remove-system" aria-label="Remove system ' + (i + 1) + '">' + ICON.x + '</button></div>' +
-      moneyField(i, 'total', 'System total', s.total) +
       '<div class="grid2">' + pctField(i, 'oh', 'Overhead', s.oh) + pctField(i, 'pr', 'Profit', s.pr) + '</div>' +
       '<div class="grid2">' + moneyField(i, 'M', 'Material', s.M) + moneyField(i, 'L', 'Labor', s.L) + '</div>' +
       '<div class="grid2">' + taxToggle(i, 'taxM', 'Sales tax on material', s.taxM !== false) + taxToggle(i, 'taxL', 'Sales tax on labor', s.taxL === true) + '</div>' +
       '<div class="recap" id="sys-recap-' + i + '"></div>' +
-      '<div id="sys-tie-' + i + '" aria-live="polite"></div>' +
+      '<div class="recap sov-in" id="sys-sov-' + i + '" hidden></div>' +
       SPLITS.map(sp => splitBlock(s, i, sp)).join('') +
       '</section>';
   }
@@ -987,8 +937,8 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
     if (p.taxM) h += '<div class="rc"><span>Sales tax ' + trim4(p.rateM) + '% on material</span><span>' + money2(p.TAX) + '</span></div>';
     if (p.taxL) h += '<div class="rc"><span>Sales tax ' + trim4(p.rateL) + '% on labor</span><span>' + money2(p.TAXL) + '</span></div>';
     if (!p.taxM && !p.taxL) h += '<div class="rc"><span>No sales tax</span><span>' + money2(0) + '</span></div>';
-    h += '<div class="rc tot"><span>System price</span><span>' + money2(p.price) + '</span></div>';
-    if (p.price !== p.V) h += '<div class="rc sub"><span>Rounded for the SOV</span><span>' + money2(p.V) + '</span></div>';
+    h += '<div class="rc tot"><span>Estimate</span><span>' + money2(p.price) + '</span></div>';
+    if (p.price !== p.V) h += '<div class="rc sub"><span>Rounded to the dollar</span><span>' + money2(p.V) + '</span></div>';
     return h;
   }
   function areaTotalHTML(s, sp, row) {
@@ -1000,32 +950,38 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
     if (t === 0) return statusIcon('watch') + '<span>No shares entered yet, so ' + sp.what + ' splits evenly.</span>';
     return statusIcon('watch') + '<span>Total ' + t + '%. The SOV scales these amounts so all ' + amt + ' of ' + sp.what + ' still gets billed.</span>';
   }
-  function tieHTML(s) {
-    const tr = rates();
-    const p = E.priceSystem(s, tr);
-    if (p.Sub <= 0) return '';
-    const T = E.toCents(s.total);
-    if (!T) return '<div class="tie"><span class="tie-txt">Enter the system total to check this price against it.</span></div>';
-    if (T === p.V) return '<div class="tie">' + statusIcon('ok') + '<span class="tie-txt">Ties to the ' + moneyAuto(T) + ' system total' + (R && !R.empty ? ', ' + pc1(p.V / R.C) + ' of the SOV' : '') + '.</span></div>';
-    const to = E.tieOverhead(s, tr, T / 100), tp = E.tieProfit(s, tr, T / 100);
-    const btns = (to !== null ? '<button type="button" class="btn small" data-act="tie-oh" data-p="' + to + '">Set overhead to ' + to + '%</button>' : '') +
-      (tp !== null ? '<button type="button" class="btn small" data-act="tie-profit" data-p="' + tp + '">Set profit to ' + tp + '%</button>' : '');
-    return '<div class="tie">' + statusIcon('fix') + '<span class="tie-txt">' + offTxt(p.V, T) + ' the ' + moneyAuto(T) + ' system total.</span>' +
-      (btns || '<span class="note">Overhead and profit can\'t close this gap. Check the costs.</span>') + '</div>';
+  const signed = c => (c > 0 ? '+' : '') + money(c, R && R.cents);
+  const overUnder = (x, what) => (x < 0 ? pc1(-x) + ' under ' : pc1(x) + ' over ') + what;
+  // How a system lands in the SOV: its estimate plus its share of the contract balance, split into material and labor.
+  function sovHTML(i) {
+    const r = R && !R.empty ? R.sysRows.find(x => x.idx === i) : null;
+    if (!r) return '';
+    const d = r.L > 0 ? r.laborNet / r.L - 1 : null;
+    return '<div class="rc"><span>Share of the contract balance</span><span>' + signed(r.spread) + '</span></div>' +
+      '<div class="rc tot"><span>In the SOV · ' + pc1(r.share / R.C) + ' of the contract</span><span' + (r.share < 0 ? ' class="neg"' : '') + '>' + money(r.share, R.cents) + '</span></div>' +
+      (r.M > 0 ? '<div class="rc sub"><span>Material' + (r.mAreas ? ', ' + r.mAreas + ' areas' : '') + ' · ' + overUnder(r.mk, 'invoice') + '</span><span>' + money(r.mat, R.cents) + '</span></div>' : '') +
+      (r.L > 0 || r.labor ? '<div class="rc sub"><span>Labor' + (r.areas ? ', ' + r.areas + ' areas' : '') + (d !== null ? ' · ' + overUnder(d, 'cost') : '') + '</span><span' + (r.labor < 0 ? ' class="neg"' : '') + '>' + money(r.labor, R.cents) + '</span></div>' : '');
   }
-  function contractTieHTML() {
+  // Contract sum, less the general lines and the systems' estimates, leaves the balance spread over the systems.
+  function contractHTML() {
     const contract = E.toCents(state.contract);
-    if (!contract) return '<div class="tie"><span class="tie-txt">Enter the contract sum to check that the systems add up to it.</span></div>';
-    if (!R || R.empty) return '<div class="tie"><span class="tie-txt">Add a system to compare against the ' + moneyAuto(contract) + ' contract sum.</span></div>';
-    const n = R.sysRows.length;
-    if (R.C === contract) return '<div class="tie">' + statusIcon('ok') + '<span class="tie-txt">' + n + ' system' + (n === 1 ? '' : 's') + ' add up to ' + money(R.C) + '. Ties to the contract sum.</span></div>';
-    return '<div class="tie">' + statusIcon('fix') + '<span class="tie-txt">Systems add up to ' + moneyAuto(R.C) + ', ' + offTxt(R.C, contract) + ' the contract sum.</span></div>';
+    if (!R || R.empty) return '<div class="tie"><span class="tie-txt">' + (contract
+      ? 'Add a system to spread the ' + moneyAuto(contract) + ' contract sum over.'
+      : 'The SOV adds up to the contract sum: general lines first, the balance spread over your systems.') + '</span></div>';
+    if (!contract) return '<div class="tie">' + statusIcon('watch') + '<span class="tie-txt">Enter the contract sum. Until then the SOV adds up to your systems\' estimates, ' + money(R.est) + ', with the general lines taken from them.</span></div>';
+    return '<div class="recap">' +
+      '<div class="rc"><span>Contract sum</span><span>' + money(R.C, R.cents) + '</span></div>' +
+      '<div class="rc"><span>General lines</span><span>' + money(-R.G, R.cents) + '</span></div>' +
+      '<div class="rc"><span>Systems\' estimates</span><span>' + money(-R.est, R.cents) + '</span></div>' +
+      '<div class="rc tot"><span>Balance</span><span>' + signed(R.balance) + '</span></div></div>' +
+      '<p class="note">' + (R.balance === 0 ? 'The contract covers the general lines and your estimates exactly.'
+        : (R.balance > 0 ? 'Added to' : 'Taken from') + ' the systems in proportion to their estimates, across material and labor.') + '</p>';
   }
   function renderSystems() {
     let h = exampleBanner();
     h += '<div class="card form"><div class="field"><label for="project">Project</label><input class="txt" id="project" autocomplete="off" placeholder="Project name" value="' + esc(state.project) + '"></div>' +
       '<div class="field"><label for="contract">Contract sum</label><div class="inp"><span class="pre">$</span><input id="contract" data-money inputmode="decimal" autocomplete="off" placeholder="0.00" value="' + esc(moneyInput(state.contract)) + '"></div></div>' +
-      '<div id="contract-tie" aria-live="polite"></div></div>';
+      '<div id="contract-tie"></div></div>';
     state.systems.forEach((s, i) => { h += systemCard(s, i); });
     h += '<div class="sys-actions"><button type="button" class="btn" data-act="add-system">' + ICON.plus + ' Add system</button><button type="button" class="btn ghost" data-act="clear-all">Clear all</button></div>';
     $('#panel-systems').innerHTML = h;
@@ -1034,7 +990,7 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
   function updateRecaps() {
     state.systems.forEach((s, i) => {
       const el = $('#sys-recap-' + i); if (el) el.innerHTML = recapHTML(s);
-      const tie = $('#sys-tie-' + i); if (tie) tie.innerHTML = tieHTML(s);
+      const sv = $('#sys-sov-' + i); if (sv) { const h = sovHTML(i); sv.innerHTML = h; sv.hidden = !h; }
       const row = R && !R.empty ? R.sysRows.find(r => r.idx === i) : null;
       SPLITS.forEach(sp => {
         s[sp.arr].forEach((a, k) => {
@@ -1045,7 +1001,7 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
       });
     });
     const ct = $('#contract-tie');
-    if (ct) ct.innerHTML = contractTieHTML();
+    if (ct) ct.innerHTML = contractHTML();
   }
 
   /* ---------- SOV ---------- */
@@ -1056,7 +1012,7 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
   function postureNote() {
     if (R.posture === 'conservative') return 'Precon and site-start lines at the low end of your ranges, with more held back for cleanup and closeout.';
     if (R.posture === 'balanced') return 'Your framework\'s selected percentage on every general line.';
-    if (R.posture === 'max') return 'Precon and site-start lines at the top of their ranges. Your overhead has to pay for them, so keep an eye on the labor checks.';
+    if (R.posture === 'max') return 'Precon and site-start lines at the top of their ranges. They come off the top of the contract and leave less for material and labor, so keep an eye on the labor checks.';
     return 'Your own percentages from Settings. Review still checks every guardrail.';
   }
   function postureNoteFull() {
@@ -1064,10 +1020,8 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
     return postureNote() + (fixed.length ? ' Lines entered in dollars (' + esc(fixed.join(', ')) + ') stay as entered.' : '');
   }
   function heroTie() {
-    const c = R.contract;
-    if (!c) return '<p class="hero-tie"><span>No contract sum entered to check against.</span></p>';
-    if (R.C === c) return '<p class="hero-tie">' + statusIcon('ok') + '<span>Ties to the contract sum</span></p>';
-    return '<p class="hero-tie">' + statusIcon('fix') + '<span>' + offTxt(R.C, c) + ' the ' + moneyAuto(c) + ' contract sum</span></p>';
+    if (!R.contract) return '<p class="hero-tie">' + statusIcon('watch') + '<span>No contract sum yet, so it adds up to your estimates</span></p>';
+    return '<p class="hero-tie">' + statusIcon('ok') + '<span>Equals the contract sum</span></p>';
   }
   function kpis() {
     const cov = R.btfCov;
@@ -1125,7 +1079,7 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
       '<div class="card posture"><div class="eyebrow">Front-load posture</div>' +
       '<div class="seg-ctl' + (state.custom ? ' four' : '') + '" role="group" aria-label="Front-load posture">' + postureButtons() + '</div>' +
       '<p class="note">' + postureNoteFull() + '</p>' +
-      '<p class="note">Material lines carry material cost, sales tax and each system\'s share of profit. Overhead pays for the general lines. Both percentages are set per system on the Systems tab.</p></div>' +
+      '<p class="note">General lines come off the top of the contract sum. The balance is spread over the systems in proportion to their estimates, and each system\'s material and labor lines carry its overhead and profit.</p></div>' +
       '<div class="card">' + kpis() + flow() + '</div>' +
       sheet() +
       '<div class="copy-row"><button type="button" class="btn primary" id="copy-sov">' + ICON.copy + 'Copy SOV for Excel</button>' +
@@ -1160,21 +1114,18 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
         : 'Nothing for a GC reviewer to question. Checks that pass aren\'t listed.') + '</p></div>';
     if (open.length) h += '<div class="card checks">' + open.map(checkRow).join('') + '</div>';
 
-    h += '<div class="card"><div class="eyebrow">Scope reconciliation</div><p class="note" style="margin-top:4px">Each system\'s lines plus its share of the shared lines add back to its price. Same test as the Scope Reconciliation sheet.</p>';
+    h += '<div class="card"><div class="eyebrow">Scope reconciliation</div><p class="note" style="margin-top:4px">Each system carries its estimate plus its share of the contract balance, split between material and labor.</p>';
     R.sysRows.forEach(r => {
       const d = r.L > 0 ? r.laborNet / r.L - 1 : null;
-      let tie;
-      if (r.tie === true) tie = '<div class="rc-cov">' + statusIcon('ok') + ' Ties to the ' + moneyAuto(r.T) + ' system total</div>';
-      else if (r.tie === false) tie = '<div class="rc-cov">' + statusIcon('fix') + ' ' + offTxt(r.V, r.T) + ' the ' + moneyAuto(r.T) + ' system total</div>';
-      else tie = '<div class="rc-cov">No system total entered</div>';
-      h += '<div class="recon"><div class="rc-head"><span class="rc-name">' + esc(r.name) + '</span><span class="rc-v">' + money(r.V, R.cents) + '</span></div><dl>' +
-        '<dt>Material' + (r.M > 0 ? ' <span class="muted">(' + (r.mAreas ? r.mAreas + ' areas, ' : '') + 'with tax, ' + pc1(r.mk) + ' over invoice)</span>' : '') + '</dt><dd>' + money(r.mat, R.cents) + '</dd>' +
+      h += '<div class="recon"><div class="rc-head"><span class="rc-name">' + esc(r.name) + '</span><span class="rc-v">' + money(r.share, R.cents) + '</span></div><dl>' +
+        '<dt>Material' + (r.M > 0 ? ' <span class="muted">(' + (r.mAreas ? r.mAreas + ' areas, ' : '') + 'with tax, ' + overUnder(r.mk, 'invoice') + ')</span>' : '') + '</dt><dd>' + money(r.mat, R.cents) + '</dd>' +
         '<dt>Labor' + (r.areas || r.TAXL ? ' <span class="muted">(' + [r.areas ? r.areas + ' areas' : '', r.TAXL ? 'with ' + money(r.TAXL) + ' tax' : ''].filter(Boolean).join(', ') + ')</span>' : '') + '</dt><dd' + (r.labor < 0 ? ' class="neg"' : '') + '>' + money(r.labor, R.cents) + '</dd>' +
-        '<dt>Shared general lines</dt><dd>' + money(r.gen, R.cents) + '</dd>' +
-        '<dt class="rc-tot">System price</dt><dd class="rc-tot">' + money(r.total, R.cents) + '</dd></dl>' + tie +
+        '<dt class="rc-tot">In the SOV</dt><dd class="rc-tot">' + money(r.share, R.cents) + '</dd></dl>' +
+        '<div class="rc-cov">Estimate ' + money(r.V, R.cents) + ' · share of the balance ' + signed(r.spread) + '</div>' +
         (d !== null ? '<div class="rc-cov">Labor ' + money(r.laborNet) + (r.TAXL ? ' before tax' : '') + ' against cost ' + money(r.L) + ' · ' + (d >= 0 ? '+' : '−') + pc1(Math.abs(d)) + '</div>' : '') + '</div>';
     });
-    h += '<p class="note" style="margin-top:10px">Shared general lines, equipment included, are split by system price.</p></div>';
+    h += '<p class="note" style="margin-top:10px">General lines ' + money(R.G, R.cents) + ' plus the systems ' + money(R.C - R.G, R.cents) + ' = ' + money(R.C, R.cents) +
+      (R.contract ? ', the contract sum.' : ', your estimates. Enter the contract sum on the Systems tab.') + '</p></div>';
     el.innerHTML = h;
   }
 
@@ -1229,7 +1180,7 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
     const custom = state.posture === 'custom' && state.custom;
     let h = '<div class="card"><div class="eyebrow">General lines</div><p class="note" style="margin-top:4px">' +
       'Enter each line as a % of the SOV or as a dollar amount. ' + (custom ? 'Percentages show your custom values' : 'Percentages show the ' + esc(postureLabel(state.posture)) + ' preset') +
-      ', and editing one switches the SOV to Custom. Dollar lines stay as entered in every posture. Overhead pays for all of them.</p>';
+      ', and editing one switches the SOV to Custom. Dollar lines stay as entered in every posture. All of them come off the top of the contract sum.</p>';
     E.GENERAL.forEach(g => { h += genRow(g, pct); });
     if (state.extra.length) {
       h += '<div class="x-title">Added lines<span class="set-hint">Same value in every posture. Review flags a front-end one over ' + MAX_FRONT + '% of the SOV, the largest in your framework.</span></div>';
@@ -1251,7 +1202,7 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
 
     h += '<div class="card"><div class="eyebrow">Contract</div>';
     h += setRow('set-retainage', 'data-set="retainage" data-pct', 'Retainage', 'Held from every billing until closeout', trimNum(s.retainage), '%');
-    h += setRow('set-bond', 'data-set="bond" data-money', 'P&amp;P bond premium', 'Adds a precon bond line at the invoiced premium, paid from overhead. Leave blank if there is no bond', moneyInput(s.bond), '', '$');
+    h += setRow('set-bond', 'data-set="bond" data-money', 'P&amp;P bond premium', 'Adds a precon bond line at the invoiced premium, off the top of the contract sum. Leave blank if there is no bond', moneyInput(s.bond), '', '$');
     h += '<div class="set-row" style="grid-template-columns:1fr"><div class="set-name">Round % general lines to<span class="set-hint">Dollar lines, material and labor stay to the dollar</span></div>' +
       '<div class="seg-ctl round-ctl" role="group" aria-label="Rounding">' + [1, 10, 50, 100].map(n => '<button type="button" data-round="' + n + '" aria-pressed="' + (Number(s.rounding) === n) + '">$' + n + '</button>').join('') + '</div></div>';
     h += '</div>';
@@ -1456,22 +1407,6 @@ details.areas summary { cursor: pointer; font-weight: 600; font-size: 14px; colo
         dropExample();
         renderSystems(); changed();
       });
-    } else if (act === 'tie-oh') {
-      const s = state.systems[i];
-      if (!s) return;
-      s.oh = Number(t.dataset.p);
-      dropExample();
-      changed(); renderSystems();
-      const el = $('#sys-oh-' + i); if (el) el.focus({ preventScroll: true });
-      toast('Overhead set to ' + trim4(s.oh) + '%. ' + (s.name || 'System ' + (i + 1)) + ' now ties to its total.');
-    } else if (act === 'tie-profit') {
-      const s = state.systems[i];
-      if (!s) return;
-      s.pr = Number(t.dataset.p);
-      dropExample();
-      changed(); renderSystems();
-      const el = $('#sys-pr-' + i); if (el) el.focus({ preventScroll: true });
-      toast('Profit set to ' + trim4(s.pr) + '%. ' + (s.name || 'System ' + (i + 1)) + ' now ties to its total.');
     } else if (act === 'add-extra') {
       state.extra.push(blankExtra());
       changed(); renderSettings();
